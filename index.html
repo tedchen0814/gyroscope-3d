@@ -1,0 +1,192 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>3D 陀螺儀</title>
+<style>
+  /* Single dark look on purpose: a studio backdrop for brass and chrome. */
+  :root{--bg:#0e0e12;--fg:#e8e4da;--panel:rgba(0,0,0,.55);--accent:#d9a85b;color-scheme:dark}
+  @media (prefers-reduced-motion: reduce){#tip{display:none}}
+  html,body{margin:0;height:100%;background:var(--bg);color:var(--fg);font:15px/1.5 system-ui,sans-serif;overflow:hidden}
+  canvas{display:block;touch-action:none}
+  #hud{position:fixed;left:12px;top:12px;background:var(--panel);padding:8px 12px;border-radius:8px;white-space:pre;display:none;margin:0}
+  #load{position:fixed;inset:0;display:grid;place-items:center;font-size:18px}
+  #bar{position:fixed;left:0;right:0;bottom:calc(16px + env(safe-area-inset-bottom));display:flex;justify-content:center;gap:10px;flex-wrap:wrap;padding:0 16px}
+  #bar button{font:inherit;color:var(--bg);background:var(--accent);border:0;border-radius:999px;padding:10px 18px;cursor:pointer}
+  #bar button.off{background:var(--panel);color:var(--fg);outline:1px solid var(--accent)}
+  #bar button:focus-visible{outline:3px solid #fff}
+  #tip{position:fixed;left:0;right:0;top:calc(14px + env(safe-area-inset-top));text-align:center;font-size:13px;opacity:.75;pointer-events:none}
+</style>
+<script type="importmap">
+{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.169.0/build/three.module.js",
+"three/addons/":"https://cdn.jsdelivr.net/npm/three@0.169.0/examples/jsm/"}}
+</script>
+</head>
+<body>
+<div id="load">載入中…</div>
+<div id="tip">拖曳旋轉・雙指縮放</div>
+<pre id="hud"></pre>
+<div id="bar">
+  <button id="spinBtn" type="button">暫停轉子</button>
+  <button id="tiltBtn" type="button" hidden>啟用傾斜控制</button>
+</div>
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { DRACOLoader } from 'three/addons/loaders/DRACOLoader.js';
+import { KTX2Loader } from 'three/addons/loaders/KTX2Loader.js';
+import { MeshoptDecoder } from 'three/addons/libs/meshopt_decoder.module.js';
+import { RGBELoader } from 'three/addons/loaders/RGBELoader.js';
+import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+
+const params = new URLSearchParams(location.search);
+const MODEL = params.get('model') ?? 'gyroscope.glb';
+const ENV_HDR = params.get('env') ?? 'studio_1k.hdr';
+const SHOW_HUD = params.has('hud');
+const LIBS = 'https://cdn.jsdelivr.net/npm/three@0.169.0/examples/jsm/libs/';
+
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.setSize(innerWidth, innerHeight);
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.15;
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+try {
+  const hdr = await new RGBELoader().loadAsync(ENV_HDR);
+  hdr.mapping = THREE.EquirectangularReflectionMapping;
+  scene.environment = hdr; scene.background = hdr; scene.backgroundBlurriness = 0.35; scene.backgroundIntensity = 0.5;
+} catch (e) {
+  // HDR missing or blocked by the host: fall back to a built-in studio so metal still has something to reflect.
+  console.warn('HDR not loaded, using RoomEnvironment', e);
+  const pmrem = new THREE.PMREMGenerator(renderer);
+  scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
+  scene.background = new THREE.Color(0x0e0e12);
+}
+
+const loader = new GLTFLoader()
+  .setDRACOLoader(new DRACOLoader().setDecoderPath(LIBS + 'draco/gltf/'))
+  .setKTX2Loader(new KTX2Loader().setTranscoderPath(LIBS + 'basis/').detectSupport(renderer))
+  .setMeshoptDecoder(MeshoptDecoder);
+const gltf = await loader.loadAsync(MODEL);
+
+// Put the model in a pivot at its centre so phone tilt rotates it in place.
+const box = new THREE.Box3().setFromObject(gltf.scene);
+const center = box.getCenter(new THREE.Vector3());
+const radius = box.getBoundingSphere(new THREE.Sphere()).radius;
+const pivot = new THREE.Group(); pivot.position.copy(center); scene.add(pivot);
+gltf.scene.position.sub(center); pivot.add(gltf.scene);
+
+// Camera from Blender (direction only); distance is refit to the screen shape.
+let camera = gltf.cameras[0];
+const dir = new THREE.Vector3(0.6, 0.35, 0.7).normalize();
+if (camera) {
+  camera.updateMatrixWorld();
+  const p = new THREE.Vector3(), q = new THREE.Quaternion();
+  camera.matrixWorld.decompose(p, q, new THREE.Vector3());
+  camera.removeFromParent();
+  dir.copy(p).sub(center).normalize();
+} else {
+  camera = new THREE.PerspectiveCamera(30, 1, 0.1, 100);
+}
+camera.near = 0.05; camera.far = 100;
+
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.enableDamping = true; controls.enablePan = false;
+controls.target.copy(center);
+controls.maxPolarAngle = Math.PI * 0.62;   // a little below the horizon is fine, never under the base
+controls.minDistance = radius * 1.3; controls.maxDistance = radius * 6;
+
+function fitCamera() {
+  camera.aspect = innerWidth / innerHeight;
+  const vFov = THREE.MathUtils.degToRad(camera.fov);
+  const hFov = 2 * Math.atan(Math.tan(vFov / 2) * camera.aspect);
+  const dist = radius * 1.08 / Math.sin(Math.min(vFov, hFov) / 2);   // portrait: horizontal FOV is the limit
+  const d = camera.position.distanceTo(center) > 0 ? camera.position.clone().sub(center).normalize() : dir;
+  camera.position.copy(center).addScaledVector(d.lengthSq() ? d : dir, dist);
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+  controls.update();
+}
+camera.position.copy(center).addScaledVector(dir, 1);
+fitCamera();
+addEventListener('resize', fitCamera);
+
+// Gimbal parts by Blender name. glTF is Y-up: Blender local Z -> local Y.
+const outer = gltf.scene.getObjectByName('OuterGimbal');
+const inner = gltf.scene.getObjectByName('InnerGimbal');
+const rotor = gltf.scene.getObjectByName('Rotor');
+const outerY0 = outer?.rotation.y ?? 0, innerX0 = inner?.rotation.x ?? 0;
+let spinning = true, spinSpeed = 18;   // rad/s
+
+const spinBtn = document.getElementById('spinBtn');
+spinBtn.onclick = () => { spinning = !spinning; spinBtn.textContent = spinning ? '暫停轉子' : '轉動轉子'; spinBtn.classList.toggle('off', !spinning); };
+
+// ---- phone tilt (DeviceOrientation) --------------------------------------
+// Needs a secure context (https or localhost); iOS additionally needs a tap -> requestPermission().
+const tiltBtn = document.getElementById('tiltBtn');
+const tilt = { on: false, base: null, x: 0, y: 0 };
+const isTouch = matchMedia('(pointer:coarse)').matches;
+if ('DeviceOrientationEvent' in window && isTouch) tiltBtn.hidden = false;
+function onOrient(e) {
+  if (e.beta == null || e.gamma == null) return;
+  // Map to the current screen orientation so "tilt right" always means right.
+  const a = (screen.orientation?.angle ?? window.orientation ?? 0) % 360;
+  let fb = e.beta, lr = e.gamma;
+  if (a === 90) [fb, lr] = [-e.gamma, e.beta]; else if (a === 270 || a === -90) [fb, lr] = [e.gamma, -e.beta];
+  if (!tilt.base) tilt.base = { fb, lr };      // the way the phone is held now = neutral
+  const clamp = v => THREE.MathUtils.clamp(v, -35, 35);
+  tilt.x = THREE.MathUtils.degToRad(clamp(fb - tilt.base.fb)) * 0.8;
+  tilt.y = THREE.MathUtils.degToRad(clamp(lr - tilt.base.lr)) * 1.2;
+}
+tiltBtn.onclick = async () => {
+  if (tilt.on) {
+    removeEventListener('deviceorientation', onOrient); tilt.on = false; tilt.x = tilt.y = 0;
+    tiltBtn.textContent = '啟用傾斜控制'; tiltBtn.classList.remove('off'); return;
+  }
+  try {
+    if (typeof DeviceOrientationEvent.requestPermission === 'function') {
+      const r = await DeviceOrientationEvent.requestPermission();
+      if (r !== 'granted') throw new Error('未授權動作與方向存取');
+    }
+    if (!window.isSecureContext) throw new Error('需要 https 連線才能讀取陀螺儀');
+    tilt.base = null; tilt.on = true;
+    addEventListener('deviceorientation', onOrient);
+    tiltBtn.textContent = '關閉傾斜控制'; tiltBtn.classList.add('off');
+  } catch (err) { tiltBtn.textContent = err.message; }
+};
+window.__tilt = tilt; window.__onOrient = onOrient;   // for desktop testing
+
+document.getElementById('load').remove();
+window.__three = { THREE, renderer, scene, camera, controls, gltf };
+
+const hud = document.getElementById('hud');
+if (SHOW_HUD) hud.style.display = 'block';
+const clock = new THREE.Clock();
+let frames = 0, last = performance.now();
+renderer.setAnimationLoop(() => {
+  const dt = Math.min(clock.getDelta(), 0.05), t = clock.elapsedTime;
+  if (spinning) {
+    rotor && (rotor.rotation.y += spinSpeed * dt);
+    outer && (outer.rotation.y = outerY0 + t * 0.35);                 // slow precession
+    inner && (inner.rotation.x = innerX0 + Math.sin(t * 1.7) * 0.06); // slight nutation
+  }
+  pivot.rotation.x += (tilt.x - pivot.rotation.x) * 0.12;   // smooth the sensor noise
+  pivot.rotation.z += (-tilt.y - pivot.rotation.z) * 0.12;
+  controls.update();
+  renderer.render(scene, camera);
+  if (!SHOW_HUD) return;
+  frames++;
+  const now = performance.now();
+  if (now - last > 500) {
+    const i = renderer.info;
+    hud.textContent = `FPS ${Math.round(frames * 1000 / (now - last))}\n三角面 ${i.render.triangles}\nDraw Call ${i.render.calls}`;
+    frames = 0; last = now;
+  }
+});
+</script>
+</body>
+</html>
