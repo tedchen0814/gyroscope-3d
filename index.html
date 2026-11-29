@@ -56,6 +56,7 @@ document.body.appendChild(renderer.domElement);
 
 const scene = new THREE.Scene();
 try {
+  if (!ENV_HDR) throw new Error('no HDR configured');
   const hdr = await new RGBELoader().loadAsync(ENV_HDR);
   hdr.mapping = THREE.EquirectangularReflectionMapping;
   scene.environment = hdr; scene.background = hdr; scene.backgroundBlurriness = 0.35; scene.backgroundIntensity = 0.5;
